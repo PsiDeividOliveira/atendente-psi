@@ -372,23 +372,45 @@ export async function listarPausas() {
 // Usa a mesma tabela de pausas, com uma chave reservada. O admin nunca é bloqueado.
 export const GLOBAL_KEY = '__GLOBAL__';
 
+// DIAGNÓSTICO: imprime o estado REAL da linha global direto do banco (sem filtro de
+// data), junto com o now() do servidor, pra sabermos se a gravação persiste.
+async function dbgSilencio(tag) {
+  try {
+    const { rows } = await q(
+      `select contato, ate, ate > now() as ativo, now() as agora, criado_em from pausas where contato = $1`,
+      [GLOBAL_KEY],
+    );
+    if (!rows.length) console.log(`[silencio][dbg ${tag}] SEM linha __GLOBAL__ no banco | agora=(sem leitura)`);
+    else {
+      const r = rows[0];
+      console.log(`[silencio][dbg ${tag}] ate=${new Date(r.ate).toISOString()} ativo=${r.ativo} agora=${new Date(r.agora).toISOString()} criado=${new Date(r.criado_em).toISOString()}`);
+    }
+  } catch (e) { console.log(`[silencio][dbg ${tag}] erro: ${e.message}`); }
+}
+
 // Silencia por X minutos a partir de agora.
 export async function silenciarPorMinutos(minutos, motivo = 'silenciado pelo Deivid') {
+  console.log(`[silencio] silenciarPorMinutos(${minutos}) chamado`);
   await pausarContato(GLOBAL_KEY, minutos, motivo);
+  await dbgSilencio('apos silenciarPorMinutos');
 }
 
 // Silencia até uma data/hora ABSOLUTA, interpretada no fuso de Brasília.
 // quandoISO = 'YYYY-MM-DDTHH:MM:SS'
 export async function silenciarAte(quandoISO, motivo = 'silenciado pelo Deivid') {
+  console.log(`[silencio] silenciarAte(${quandoISO}) chamado`);
   await q(
     `insert into pausas (contato, ate, motivo, criado_em)
      values ($1, ($2::timestamp at time zone 'America/Sao_Paulo'), $3, now())
      on conflict (contato) do update set ate=excluded.ate, motivo=excluded.motivo, criado_em=now()`,
     [GLOBAL_KEY, quandoISO, motivo],
   );
+  await dbgSilencio('apos silenciarAte');
 }
 
 export async function reativarBot() {
+  // Stack trace pra flagrar QUALQUER reativação inesperada que esteja limpando o silêncio.
+  console.log('[silencio] reativarBot() chamado — quem chamou:\n' + new Error().stack);
   await retomarContato(GLOBAL_KEY);
 }
 
@@ -402,5 +424,6 @@ export async function statusSilencio() {
     'select ate, motivo from pausas where contato = $1 and ate > now() limit 1',
     [GLOBAL_KEY],
   );
+  await dbgSilencio('dentro de statusSilencio');
   return rows[0] || null;
 }
