@@ -725,6 +725,136 @@ async function runTool(name, input, autorizado) {
   }
 }
 
+// ── Interceptação DETERMINÍSTICA do modo inoperante ─────────────────────────
+// A IA às vezes RESPONDE "fiquei inoperante" sem CHAMAR a ferramenta silenciar_bot
+// (o log provou isso). Como isso é crítico — o bot segue atendendo cliente — tratamos
+// os comandos claros aqui no código, sem depender do modelo. Retorna o texto de
+// resposta, ou null se não for um comando reconhecido (aí segue o fluxo normal da IA).
+const PAD = (n) => String(n).padStart(2, '0');
+const RE_STATUS = /^\s*(status|t[aá] (on|off|ativo|atendendo|inoperante|operando)|est[aá] (ativo|atendendo|inoperante|operando|off|on)|voc[eê] (ainda )?est[aá] (ativo|atendendo|operando|off|inoperante)|qual.{0,12}status)\s*\??\s*$/i;
+const RE_REATIVAR = /\b(reativa(r)?|pode voltar|volta agora|volta(r)? a (atender|responder|operar|funcionar|trabalhar)|liga(r)? o bot|tira(r)? (o bot )?d[eo] inoperante|sa(i|í)r d[eo] inoperante|pode (voltar a )?atender( de novo)?)\b/i;
+// Só frases claramente GLOBAIS (evita "silencia o joão", que é pausa de contato).
+const RE_OFF = /\b(fica(r)? (inoperante|off|mudo|quieto|calado|fora|em sil[eê]ncio)|modo inoperante|inoperante|off\b|n[aã]o (atende|atender|responde|responder) (ningu[eé]m|os clientes|todo mundo|mais ningu[eé]m)|some\b|desliga(r)? o bot|p[aá]ra tudo)\b/i;
+
+function nowSP() {
+  const p = Object.fromEntries(
+    new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Sao_Paulo', year: 'numeric', month: '2-digit', day: '2-digit' })
+      .formatToParts(new Date()).map((x) => [x.type, x.value]),
+  );
+  return { ano: +p.year, mes: +p.month, dia: +p.day };
+}
+function duracaoParaMinutos(txt) {
+  const m = txt.match(/(\d+)\s*(minutos?|mins?|m|horas?|hrs?|hr|h|dias?|d)\b/i);
+  if (!m) return null;
+  const n = parseInt(m[1], 10);
+  if (!n) return null;
+  const u = m[2].toLowerCase();
+  if (u === 'h' || u === 'hr' || u === 'hrs' || u.startsWith('hora')) return n * 60;
+  if (u === 'd' || u.startsWith('dia')) return n * 1440;
+  return n; // minutos
+}
+function horaDoTexto(txt) {
+  let m = txt.match(/\b(\d{1,2})\s*[:h]\s*(\d{2})\b/);        // 20:21, 20h21
+  if (m) return { hh: +m[1], mm: +m[2] };
+  m = txt.match(/\b(\d{1,2})\s*h\b/i) || txt.match(/\b(\d{1,2})\s*horas?\b/i); // 8h, 8 horas
+  if (m) return { hh: +m[1], mm: 0 };
+  if (/meio[\s-]?dia/i.test(txt)) return { hh: 12, mm: 0 };
+  if (/manh[aã]/i.test(txt)) return { hh: 8, mm: 0 };
+  if (/tarde/i.test(txt)) return { hh: 14, mm: 0 };
+  if (/noite/i.test(txt)) return { hh: 20, mm: 0 };
+  return null;
+}
+function proxDiaSemana(alvo, base) {
+  const d = new Date(Date.UTC(base.ano, base.mes - 1, base.dia));
+  let delta = (alvo - d.getUTCDay() + 7) % 7;
+  if (delta === 0) delta = 7; // "até segunda" numa segunda = a próxima
+  d.setUTCDate(d.getUTCDate() + delta);
+  return { ano: d.getUTCFullYear(), mes: d.getUTCMonth() + 1, dia: d.getUTCDate() };
+}
+// Resolve uma data/hora ABSOLUTA de retorno a partir do texto. {ano,mes,dia,hh,mm,semAno,semDia} ou null.
+function alvoAbsoluto(txt) {
+  const base = nowSP();
+  let dia, mes, ano, semAno = false, semDia = false;
+  let m = txt.match(/at[eé]\s+(?:o\s+dia\s+)?(\d{1,2})[\/.\-](\d{1,2})(?:[\/.\-](\d{2,4}))?/i);
+  if (m) {
+    dia = +m[1]; mes = +m[2];
+    ano = m[3] ? (+m[3] < 100 ? 2000 + +m[3] : +m[3]) : base.ano;
+    semAno = !m[3];
+  } else if (/\bamanh[aã]/i.test(txt)) { // sem \b final: "ã" não é char de palavra (ASCII)
+    const d = new Date(Date.UTC(base.ano, base.mes - 1, base.dia + 1));
+    dia = d.getUTCDate(); mes = d.getUTCMonth() + 1; ano = d.getUTCFullYear();
+  } else if (/\bhoje\b|\bhj\b/i.test(txt)) {
+    dia = base.dia; mes = base.mes; ano = base.ano;
+  } else {
+    const dias = [['domingo', 0], ['segunda', 1], ['ter[cç]a', 2], ['quarta', 3], ['quinta', 4], ['sexta', 5], ['s[áa]bado', 6]];
+    let achou = null;
+    for (const [re, n] of dias) if (new RegExp('\\b' + re, 'i').test(txt)) { achou = n; break; }
+    if (achou !== null) {
+      const a = proxDiaSemana(achou, base); dia = a.dia; mes = a.mes; ano = a.ano;
+    } else if (/at[eé]\s/i.test(txt) && horaDoTexto(txt)) { // "até " (é não é char de palavra p/ \b)
+      dia = base.dia; mes = base.mes; ano = base.ano; semDia = true; // "até 20h21" = hoje (rola pra amanhã se passou)
+    } else {
+      return null;
+    }
+  }
+  const h = horaDoTexto(txt);
+  const hh = h ? h.hh : 23;
+  const mm = h ? h.mm : 59;
+  if (mes < 1 || mes > 12 || dia < 1 || dia > 31 || hh > 23 || mm > 59) return null;
+  return { ano, mes, dia, hh, mm, semAno, semDia };
+}
+
+async function comandoInoperante(txt, autorizado) {
+  const t = txt.trim();
+  // STATUS — leitura, sempre liberado.
+  if (RE_STATUS.test(t)) {
+    const st = await db.statusSilencio();
+    console.log('[silencio] comando determinístico: status');
+    return st
+      ? `Estou INOPERANTE pros clientes até ${fmtData(st.ate)}${st.motivo ? ` (${st.motivo})` : ''}.`
+      : 'Estou operando normalmente, atendendo os clientes.';
+  }
+  // Se tiver um número de contato (8+ dígitos juntos), é comando de CONTATO, não global → deixa a IA.
+  if (/\d{8,}/.test(t)) return null;
+  // REATIVAR
+  if (RE_REATIVAR.test(t) && !RE_OFF.test(t)) {
+    if (!autorizado) return null;
+    console.log('[silencio] comando determinístico: reativar');
+    await db.reativarBot();
+    return 'OK. Voltei a atender os clientes normalmente. 👊';
+  }
+  // SILENCIAR (global)
+  if (RE_OFF.test(t)) {
+    if (!autorizado) return null;
+    const volta = (st) =>
+      `OK, fiquei inoperante pros clientes AGORA. 🔇 Volto ${fmtData(st.ate)}. Você continua falando comigo normalmente; se quiser voltar antes, é só dizer "pode voltar agora".`;
+    const abs = alvoAbsoluto(t);
+    if (abs) {
+      const build = (ano, mes, dia) => `${ano}-${PAD(mes)}-${PAD(dia)}T${PAD(abs.hh)}:${PAD(abs.mm)}:00`;
+      const tenta = async (iso) => { await db.silenciarAte(iso); return db.statusSilencio(); };
+      console.log('[silencio] comando determinístico: silenciar até (abs)');
+      let st = await tenta(build(abs.ano, abs.mes, abs.dia));
+      if (!st && abs.semDia) { // hora de hoje já passou → amanhã
+        const d = new Date(Date.UTC(abs.ano, abs.mes - 1, abs.dia + 1));
+        st = await tenta(build(d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate()));
+      }
+      if (!st && abs.semAno) st = await tenta(build(abs.ano + 1, abs.mes, abs.dia)); // virada de ano
+      if (!st) { await db.reativarBot(); return '⚠️ Não consegui silenciar: a data/hora que entendi já passou. Me diz de novo até quando (ex.: "até 12/11 às 23:59").'; }
+      return volta(st);
+    }
+    const min = duracaoParaMinutos(t);
+    if (min) {
+      console.log(`[silencio] comando determinístico: silenciar por ${min}min`);
+      await db.silenciarPorMinutos(min);
+      const st = await db.statusSilencio();
+      if (!st) return '⚠️ Não consegui silenciar agora — tenta de novo, por favor.';
+      return volta(st);
+    }
+    return null; // entendi a intenção, mas não o período → deixa a IA perguntar
+  }
+  return null;
+}
+
 export async function handleAdmin(number, userText, attachment = null) {
   const base = await db.loadBase();
   const pendencias = await db.getOpenPendencias().catch(() => []);
@@ -740,6 +870,16 @@ export async function handleAdmin(number, userText, attachment = null) {
   const autorizado =
     !config.admin.passphrase ||
     hist.some((m) => typeof m.content === 'string' && m.content.includes(config.admin.passphrase));
+
+  // Atalho determinístico pros comandos CRÍTICOS de inoperante/status/voltar:
+  // executa direto no banco, sem depender da IA chamar a ferramenta (ela falhava nisso).
+  if (userText && !attachment) {
+    const resp = await comandoInoperante(userText, autorizado);
+    if (resp) {
+      await pushMessage(ADMIN_KEY, { role: 'assistant', content: resp });
+      return resp;
+    }
+  }
 
   const messages = hist.map((m) => ({ role: m.role, content: m.content }));
   while (messages.length && messages[0].role !== 'user') messages.shift();
