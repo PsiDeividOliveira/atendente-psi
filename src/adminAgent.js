@@ -307,11 +307,6 @@ const TOOLS = [
     },
   },
   {
-    name: 'reativar_bot',
-    description: 'Tira o bot do modo inoperante AGORA — volta a atender os clientes ("pode voltar agora").',
-    input_schema: { type: 'object', properties: {} },
-  },
-  {
     name: 'status_bot',
     description: 'Diz se o bot está operando ou inoperante, e até quando. Leitura.',
     input_schema: { type: 'object', properties: {} },
@@ -629,8 +624,13 @@ async function runTool(name, input, autorizado) {
         return `OK, fiquei inoperante pros clientes AGORA. 🔇 Volto ${fmtData(st.ate)}. Você continua falando comigo normalmente; e se quiser voltar antes, é só dizer "pode voltar agora".`;
       }
       case 'reativar_bot': {
-        await db.reativarBot();
-        return 'OK. Voltei a atender os clientes normalmente. 👊';
+        // SEGURANÇA: a IA NÃO reativa o silêncio global por conta própria — isso fazia o
+        // bot voltar a atender os clientes sozinho. A reativação só acontece pelo comando
+        // explícito do Deivid, tratado no atalho determinístico (RE_REATIVAR) antes da IA.
+        console.log('[silencio] IA tentou reativar_bot — BLOQUEADO (só comando explícito do Deivid reativa).');
+        const st = await db.statusSilencio();
+        if (!st) return 'O bot já está operando normalmente.';
+        return `Continuo inoperante até ${fmtData(st.ate)}. Pra voltar a atender os clientes AGORA, o Deivid precisa dizer claramente "pode voltar agora" / "reativa".`;
       }
       case 'status_bot': {
         const st = await db.statusSilencio();
@@ -732,9 +732,12 @@ async function runTool(name, input, autorizado) {
 // resposta, ou null se não for um comando reconhecido (aí segue o fluxo normal da IA).
 const PAD = (n) => String(n).padStart(2, '0');
 const RE_STATUS = /^\s*(status|t[aá] (on|off|ativo|atendendo|inoperante|operando)|est[aá] (ativo|atendendo|inoperante|operando|off|on)|voc[eê] (ainda )?est[aá] (ativo|atendendo|operando|off|inoperante)|qual.{0,12}status)\s*\??\s*$/i;
-const RE_REATIVAR = /\b(reativa(r)?|pode voltar|volta agora|volta(r)? a (atender|responder|operar|funcionar|trabalhar)|liga(r)? o bot|tira(r)? (o bot )?d[eo] inoperante|sa(i|í)r d[eo] inoperante|pode (voltar a )?atender( de novo)?)\b/i;
-// Só frases claramente GLOBAIS (evita "silencia o joão", que é pausa de contato).
-const RE_OFF = /\b(fica(r)? (inoperante|off|mudo|quieto|calado|fora|em sil[eê]ncio)|modo inoperante|inoperante|off\b|n[aã]o (atende|atender|responde|responder) (ningu[eé]m|os clientes|todo mundo|mais ningu[eé]m)|some\b|desliga(r)? o bot|p[aá]ra tudo)\b/i;
+const RE_REATIVAR = /\b(reativa(r|e)?|religa(r|e)?|pode voltar|volt(a|e|ar) agora|volt(a|e|ar) ao normal|volt(a|e|ar) pro ar|volt(a|e|ar) a (atender|responder|operar|funcionar|trabalhar)|pode (voltar a )?atender( de novo| novamente)?|pode (voltar a )?responder|pode operar|oper(a|e|ar) de novo|lig(a|ue|ar) (o bot|de novo|novamente)|retom(a|e|ar) (o atendimento|o bot|os atendimentos|tudo|geral)|tir(a|e|ar) (o bot )?d[eo] (inoperante|off|modo inoperante)|sa(i|ir|ia) d[eo] (inoperante|off|modo inoperante)|desativ(a|e|ar) o (modo )?inoperante)\b/i;
+// Frases claramente GLOBAIS de PARAR (evita "silencia o joão", que é pausa de contato).
+const RE_OFF = /\b(fic(a|ar|que) (inoperante|off|mudo|quieto|calado|fora|em sil[eê]ncio|de boa)|(entr(a|e|ar) em |ativ(a|e|ar) (o )?)?modo inoperante|\binoperante\b|\boff\b|n[aã]o (atende|atender|responde|responder|responda) (ningu[eé]m|os clientes|todo mundo|mais ningu[eé]m|mais|por enquanto|agora)|par(a|e|ar) de (atender|responder|mandar mensagem|falar com os clientes)|(paus(a|e|ar)|desativ(a|e|ar)|deslig(a|ue|ar)|suspend(a|e|er)|interromp(a|e|er)) (o bot|o atendimento|os atendimentos|tudo|geral|os clientes)|silenci(a|e|ar) (o bot|o atendimento|tudo|geral|os clientes|todo mundo)|par(a|e|ar) (o atendimento|tudo)|some\b)\b/i;
+// SAIR do inoperante: reativação explícita que CONTÉM "inoperante/off" (bate em RE_OFF também).
+// Tem prioridade sobre RE_OFF pra não tratar "sai do inoperante" como se fosse "fica off".
+const RE_SAIR = /\b((sa(i|ir|ia)|tir(a|e|ar))\s+(o bot\s+)?d[eo]\s+(inoperante|off|modo inoperante)|desativ(a|e|ar) o (modo )?inoperante)\b/i;
 
 function nowSP() {
   const p = Object.fromEntries(
@@ -816,8 +819,9 @@ async function comandoInoperante(txt, autorizado) {
   }
   // Se tiver um número de contato (8+ dígitos juntos), é comando de CONTATO, não global → deixa a IA.
   if (/\d{8,}/.test(t)) return null;
-  // REATIVAR
-  if (RE_REATIVAR.test(t) && !RE_OFF.test(t)) {
+  // REATIVAR — comando explícito do Deivid (só o Deivid reativa; a IA nunca).
+  // RE_SAIR ("sai do inoperante" etc.) tem prioridade mesmo contendo a palavra "inoperante".
+  if (RE_SAIR.test(t) || (RE_REATIVAR.test(t) && !RE_OFF.test(t))) {
     if (!autorizado) return null;
     console.log('[silencio] comando determinístico: reativar');
     await db.reativarBot();
@@ -850,7 +854,10 @@ async function comandoInoperante(txt, autorizado) {
       if (!st) return '⚠️ Não consegui silenciar agora — tenta de novo, por favor.';
       return volta(st);
     }
-    return null; // entendi a intenção, mas não o período → deixa a IA perguntar
+    // Entendi que você quer PARAR, mas não disse por quanto tempo. Pergunto aqui mesmo
+    // (determinístico) pra NÃO depender da IA — ela falhava e deixava o bot atendendo.
+    console.log('[silencio] comando determinístico: parar sem período → perguntando');
+    return 'Beleza — quer que eu fique inoperante pros clientes. Por quanto tempo? Me diz tipo "2 horas", "30 minutos", "até amanhã 8h" ou "até 12/12 23:59".';
   }
   return null;
 }
