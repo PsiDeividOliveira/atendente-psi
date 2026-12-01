@@ -807,7 +807,54 @@ function alvoAbsoluto(txt) {
   return { ano, mes, dia, hh, mm, semAno, semDia };
 }
 
-async function comandoInoperante(txt, autorizado) {
+// Aplica o silêncio GLOBAL a partir de um texto de período ("2 horas", "até amanhã 8h",
+// "até 12/12 23:59"...). Retorna a frase de confirmação, ou null se não entendeu o período.
+async function aplicarSilencio(t) {
+  const volta = (st) =>
+    `OK, fiquei inoperante pros clientes AGORA. 🔇 Volto ${fmtData(st.ate)}. Você continua falando comigo normalmente; se quiser voltar antes, é só dizer "pode voltar agora".`;
+  const abs = alvoAbsoluto(t);
+  if (abs) {
+    const build = (ano, mes, dia) => `${ano}-${PAD(mes)}-${PAD(dia)}T${PAD(abs.hh)}:${PAD(abs.mm)}:00`;
+    const tenta = async (iso) => { await db.silenciarAte(iso); return db.statusSilencio(); };
+    console.log('[silencio] comando determinístico: silenciar até (abs)');
+    let st = await tenta(build(abs.ano, abs.mes, abs.dia));
+    if (!st && abs.semDia) { // hora de hoje já passou → amanhã
+      const d = new Date(Date.UTC(abs.ano, abs.mes - 1, abs.dia + 1));
+      st = await tenta(build(d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate()));
+    }
+    if (!st && abs.semAno) st = await tenta(build(abs.ano + 1, abs.mes, abs.dia)); // virada de ano
+    if (!st) { await db.reativarBot(); return '⚠️ Não consegui silenciar: a data/hora que entendi já passou. Me diz de novo até quando (ex.: "até 12/12 às 23:59").'; }
+    return volta(st);
+  }
+  const min = duracaoParaMinutos(t);
+  if (min) {
+    console.log(`[silencio] comando determinístico: silenciar por ${min}min`);
+    await db.silenciarPorMinutos(min);
+    const st = await db.statusSilencio();
+    if (!st) return '⚠️ Não consegui silenciar agora — tenta de novo, por favor.';
+    return volta(st);
+  }
+  return null;
+}
+
+// Já perguntamos "por quanto tempo?" no turno anterior? (pra tratar a resposta do período
+// de forma determinística, sem depender da IA).
+function perguntamosPeriodo(hist) {
+  const ultimoAssistant = [...hist].reverse().find((m) => m.role === 'assistant' && typeof m.content === 'string');
+  return Boolean(ultimoAssistant && /por quanto tempo\?/i.test(ultimoAssistant.content));
+}
+
+// A mensagem TEM CARA de resposta de período? (evita sequestrar "quantos leads hoje?" só
+// porque tem a palavra "hoje"). Exige começar com até/por/número/dia-da-semana.
+function pareceRespostaPeriodo(t) {
+  const s = t.trim();
+  if (/^(por\s+)?\d+\s*(min(utos?)?|mins?|h|hr|hrs|horas?|d|dias?)\s*\.?\??$/i.test(s)) return true; // "1 hora", "por 30 min"
+  if (/^at[eé][\s\d]/i.test(s) && alvoAbsoluto(s)) return true; // "até amanhã 8h", "até 12/12 23:59"
+  if (/^(amanh[ãa]|hoje|hj|segunda|ter[çc]a|quarta|quinta|sexta|s[áa]bado|sabado|domingo|meio[\s-]?dia)/i.test(s) && alvoAbsoluto(s)) return true;
+  return false;
+}
+
+async function comandoInoperante(txt, autorizado, hist = []) {
   const t = txt.trim();
   // STATUS — leitura, sempre liberado.
   if (RE_STATUS.test(t)) {
@@ -827,33 +874,18 @@ async function comandoInoperante(txt, autorizado) {
     await db.reativarBot();
     return 'OK. Voltei a atender os clientes normalmente. 👊';
   }
+  // RESPOSTA ao "por quanto tempo?" que perguntamos antes. A msg ("1 hora", "até amanhã 8h")
+  // sozinha não tem palavra de PARAR, então cairia na IA — tratamos aqui pra não falhar.
+  if (autorizado && perguntamosPeriodo(hist) && pareceRespostaPeriodo(t) && !RE_REATIVAR.test(t) && !RE_OFF.test(t)) {
+    const r = await aplicarSilencio(t);
+    if (r) { console.log('[silencio] comando determinístico: período respondido'); return r; }
+    // Não deu pra entender → segue o fluxo normal (a IA cuida de outro assunto).
+  }
   // SILENCIAR (global)
   if (RE_OFF.test(t)) {
     if (!autorizado) return null;
-    const volta = (st) =>
-      `OK, fiquei inoperante pros clientes AGORA. 🔇 Volto ${fmtData(st.ate)}. Você continua falando comigo normalmente; se quiser voltar antes, é só dizer "pode voltar agora".`;
-    const abs = alvoAbsoluto(t);
-    if (abs) {
-      const build = (ano, mes, dia) => `${ano}-${PAD(mes)}-${PAD(dia)}T${PAD(abs.hh)}:${PAD(abs.mm)}:00`;
-      const tenta = async (iso) => { await db.silenciarAte(iso); return db.statusSilencio(); };
-      console.log('[silencio] comando determinístico: silenciar até (abs)');
-      let st = await tenta(build(abs.ano, abs.mes, abs.dia));
-      if (!st && abs.semDia) { // hora de hoje já passou → amanhã
-        const d = new Date(Date.UTC(abs.ano, abs.mes - 1, abs.dia + 1));
-        st = await tenta(build(d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate()));
-      }
-      if (!st && abs.semAno) st = await tenta(build(abs.ano + 1, abs.mes, abs.dia)); // virada de ano
-      if (!st) { await db.reativarBot(); return '⚠️ Não consegui silenciar: a data/hora que entendi já passou. Me diz de novo até quando (ex.: "até 12/11 às 23:59").'; }
-      return volta(st);
-    }
-    const min = duracaoParaMinutos(t);
-    if (min) {
-      console.log(`[silencio] comando determinístico: silenciar por ${min}min`);
-      await db.silenciarPorMinutos(min);
-      const st = await db.statusSilencio();
-      if (!st) return '⚠️ Não consegui silenciar agora — tenta de novo, por favor.';
-      return volta(st);
-    }
+    const r = await aplicarSilencio(t);
+    if (r) return r;
     // Entendi que você quer PARAR, mas não disse por quanto tempo. Pergunto aqui mesmo
     // (determinístico) pra NÃO depender da IA — ela falhava e deixava o bot atendendo.
     console.log('[silencio] comando determinístico: parar sem período → perguntando');
@@ -881,7 +913,7 @@ export async function handleAdmin(number, userText, attachment = null) {
   // Atalho determinístico pros comandos CRÍTICOS de inoperante/status/voltar:
   // executa direto no banco, sem depender da IA chamar a ferramenta (ela falhava nisso).
   if (userText && !attachment) {
-    const resp = await comandoInoperante(userText, autorizado);
+    const resp = await comandoInoperante(userText, autorizado, hist);
     if (resp) {
       await pushMessage(ADMIN_KEY, { role: 'assistant', content: resp });
       return resp;
