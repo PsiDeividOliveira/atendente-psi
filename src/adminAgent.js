@@ -741,10 +741,31 @@ const RE_SAIR = /\b((sa(i|ir|ia)|tir(a|e|ar))\s+(o bot\s+)?d[eo]\s+(inoperante|o
 
 function nowSP() {
   const p = Object.fromEntries(
-    new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Sao_Paulo', year: 'numeric', month: '2-digit', day: '2-digit' })
-      .formatToParts(new Date()).map((x) => [x.type, x.value]),
+    new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Sao_Paulo', hourCycle: 'h23',
+      year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
+    }).formatToParts(new Date()).map((x) => [x.type, x.value]),
   );
-  return { ano: +p.year, mes: +p.month, dia: +p.day };
+  return { ano: +p.year, mes: +p.month, dia: +p.day, hh: +p.hour, mm: +p.minute };
+}
+// true se a data/hora (horário de Brasília) já passou — comparação de relógio de parede,
+// sem offset fixo (à prova de fuso). Usado pra rolar "hoje"→amanhã e "DD/MM"→ano que vem.
+function jaPassouSP(ano, mes, dia, hh, mm) {
+  const now = nowSP();
+  const cand = ((ano * 100 + mes) * 100 + dia) * 10000 + hh * 100 + mm;
+  const agora = ((now.ano * 100 + now.mes) * 100 + now.dia) * 10000 + now.hh * 100 + now.mm;
+  return cand <= agora;
+}
+// Resolve a data/hora ABSOLUTA pra um instante FUTURO, rolando o dia (se só tinha hora)
+// ou o ano (se só tinha DD/MM). Retorna {ano,mes,dia,hh,mm} já certo pra gravar de uma vez.
+function resolveFuturo(abs) {
+  let { ano, mes, dia, hh, mm, semDia, semAno } = abs;
+  if (semDia && jaPassouSP(ano, mes, dia, hh, mm)) {
+    const d = new Date(Date.UTC(ano, mes - 1, dia + 1));
+    ano = d.getUTCFullYear(); mes = d.getUTCMonth() + 1; dia = d.getUTCDate();
+  }
+  if (semAno && jaPassouSP(ano, mes, dia, hh, mm)) ano += 1;
+  return { ano, mes, dia, hh, mm };
 }
 function duracaoParaMinutos(txt) {
   const m = txt.match(/(\d+)\s*(minutos?|mins?|m|horas?|hrs?|hr|h|dias?|d)\b/i);
@@ -814,15 +835,13 @@ async function aplicarSilencio(t) {
     `OK, fiquei inoperante pros clientes AGORA. 🔇 Volto ${fmtData(st.ate)}. Você continua falando comigo normalmente; se quiser voltar antes, é só dizer "pode voltar agora".`;
   const abs = alvoAbsoluto(t);
   if (abs) {
-    const build = (ano, mes, dia) => `${ano}-${PAD(mes)}-${PAD(dia)}T${PAD(abs.hh)}:${PAD(abs.mm)}:00`;
-    const tenta = async (iso) => { await db.silenciarAte(iso); return db.statusSilencio(); };
-    console.log('[silencio] comando determinístico: silenciar até (abs)');
-    let st = await tenta(build(abs.ano, abs.mes, abs.dia));
-    if (!st && abs.semDia) { // hora de hoje já passou → amanhã
-      const d = new Date(Date.UTC(abs.ano, abs.mes - 1, abs.dia + 1));
-      st = await tenta(build(d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate()));
-    }
-    if (!st && abs.semAno) st = await tenta(build(abs.ano + 1, abs.mes, abs.dia)); // virada de ano
+    // Resolve o instante FUTURO no JS (rola dia/ano se preciso) e grava UMA vez só.
+    // Antes gravava "hoje" (passado → bot destravava por um instante) e só depois corrigia.
+    const f = resolveFuturo(abs);
+    const iso = `${f.ano}-${PAD(f.mes)}-${PAD(f.dia)}T${PAD(f.hh)}:${PAD(f.mm)}:00`;
+    console.log(`[silencio] comando determinístico: silenciar até ${iso} (abs)`);
+    await db.silenciarAte(iso);
+    const st = await db.statusSilencio();
     if (!st) { await db.reativarBot(); return '⚠️ Não consegui silenciar: a data/hora que entendi já passou. Me diz de novo até quando (ex.: "até 12/12 às 23:59").'; }
     return volta(st);
   }
